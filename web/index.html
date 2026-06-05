@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>X11 Desktop Share - WebRTC</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: #000;
+            color: #fff;
+        }
+        .viewport {
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            background: #000;
+        }
+        video {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            max-width: none;
+            max-height: none;
+            object-fit: contain;
+            object-position: top left;
+            background: #000;
+            cursor: default;
+        }
+        .status {
+            position: fixed;
+            top: 8px;
+            left: 8px;
+            z-index: 10;
+            padding: 4px 8px;
+            border-radius: 4px;
+            background: rgba(0,0,0,0.72);
+            color: #ddd;
+            font-size: 12px;
+            line-height: 1.4;
+            pointer-events: none;
+        }
+        .status.connected { color: #7ee787; }
+        .status.connecting { color: #ffcf66; }
+        .status.disconnected { color: #ff7b72; }
+        body.captured video { cursor: none; }
+        .remote-cursor {
+            position: fixed;
+            left: 0;
+            top: 0;
+            z-index: 9;
+            width: 24px;
+            height: 24px;
+            pointer-events: none;
+            opacity: 0;
+            transform: translate3d(-100px, -100px, 0);
+            background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M3 2 L3 21 L8.8 15.3 L12.2 22 L15.1 20.6 L11.7 14.3 L19.5 14.3 Z' fill='white' stroke='black' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E") 0 0 / 24px 24px no-repeat;
+        }
+        .remote-cursor.visible { opacity: 1; }
+    </style>
+</head>
+<body>
+    <div class="viewport" id="viewport">
+        <video id="video" autoplay playsinline></video>
+    </div>
+    <div class="remote-cursor" id="remoteCursor"></div>
+    <div class="status disconnected" id="status">连接中</div>
+
+    <script>
+        const video = document.getElementById('video');
+        const status = document.getElementById('status');
+        const cursorEl = document.getElementById('remoteCursor');
+
+        let pc = null;
+        let ws = null;
+        let connectionState = 'disconnected';
+        let videoDetail = '等待视频';
+        let inputCaptured = false;
+        let remoteCursor = { x: 0, y: 0 };
+        const pressedKeys = new Map();
+
+        // Generate random session ID
+        const sessionId = Math.random().toString(36).substring(7);
+
+        function updateStatus(state) {
+            connectionState = state;
+            renderStatus();
+        }
+
+        function showError(msg) {
+            videoDetail = '错误';
+            status.textContent = sessionId + ' 错误 ' + msg;
+            status.className = 'status disconnected';
+            console.error(msg);
+        }
+
+        function setDetail(msg) {
+            videoDetail = msg;
+            renderStatus();
+        }
+
+        function renderStatus() {
+            status.className = 'status ' + connectionState;
+            const stateText = connectionState === 'connected'
+                ? '已连接'
+                : connectionState === 'connecting'
+                    ? '连接中'
+                    : '未连接';
+            const inputText = inputCaptured ? '输入: 已捕获 F8退出' : '输入: 未捕获 F8进入';
+            status.textContent = sessionId + ' ' + stateText + ' ' + videoDetail + ' ' + inputText;
+        }
+
+        function canSendInput() {
+            return inputCaptured && ws && ws.readyState === WebSocket.OPEN;
+        }
+
+        function sendInput(data) {
+            if (!canSendInput()) return;
+            ws.send(JSON.stringify({
+                type: 'input',
+                sessionId: sessionId,
+                data: data
+            }));
+        }
+
+        function sendInputAlways(data) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: 'input',
+                sessionId: sessionId,
+                data: data
+            }));
+        }
+
+        function videoMetrics() {
+            if (!video.videoWidth || !video.videoHeight) return null;
+            const rect = video.getBoundingClientRect();
+            const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+            const displayWidth = video.videoWidth * scale;
+            const displayHeight = video.videoHeight * scale;
+            return { rect, scale, displayWidth, displayHeight };
+        }
+
+        function eventToRemotePoint(event) {
+            const metrics = videoMetrics();
+            if (!metrics) return null;
+            const localX = event.clientX - metrics.rect.left;
+            const localY = event.clientY - metrics.rect.top;
+            if (localX < 0 || localY < 0 || localX >= metrics.displayWidth || localY >= metrics.displayHeight) {
+                return null;
+            }
+            return {
+                x: clamp(Math.floor(localX / metrics.scale), 0, video.videoWidth - 1),
+                y: clamp(Math.floor(localY / metrics.scale), 0, video.videoHeight - 1)
+            };
+        }
+
+        function remoteToClientPoint(point) {
+            const metrics = videoMetrics();
+            if (!metrics || !point) return null;
+            return {
+                x: metrics.rect.left + point.x * metrics.scale,
+                y: metrics.rect.top + point.y * metrics.scale
+            };
+        }
+
+        function updateCursor(point) {
+            if (point) remoteCursor = point;
+            const clientPoint = remoteToClientPoint(remoteCursor);
+            if (!inputCaptured || !clientPoint) {
+                cursorEl.classList.remove('visible');
+                return;
+            }
+            cursorEl.style.transform = 'translate3d(' + clientPoint.x + 'px, ' + clientPoint.y + 'px, 0)';
+            cursorEl.classList.add('visible');
+        }
+
+        function updateLockedRemotePoint(event) {
+            const metrics = videoMetrics();
+            if (!metrics) return null;
+            remoteCursor.x = clamp(Math.round(remoteCursor.x + event.movementX / metrics.scale), 0, video.videoWidth - 1);
+            remoteCursor.y = clamp(Math.round(remoteCursor.y + event.movementY / metrics.scale), 0, video.videoHeight - 1);
+            return { x: remoteCursor.x, y: remoteCursor.y };
+        }
+
+        function clamp(value, min, max) {
+            return Math.max(min, Math.min(max, value));
+        }
+
+        function xButton(domButton) {
+            if (domButton === 0) return 1;
+            if (domButton === 1) return 2;
+            if (domButton === 2) return 3;
+            return 0;
+        }
+
+        function keyPayload(event, action) {
+            return {
+                action: action,
+                code: event.code || '',
+                key: event.key || '',
+                repeat: action === 'keydown' ? event.repeat : false,
+                ctrlKey: event.ctrlKey,
+                shiftKey: event.shiftKey,
+                altKey: event.altKey,
+                metaKey: event.metaKey
+            };
+        }
+
+        function releasePressedKeys() {
+            if (pressedKeys.size === 0) return;
+            for (const payload of Array.from(pressedKeys.values()).reverse()) {
+                sendInputAlways({
+                    action: 'keyup',
+                    code: payload.code,
+                    key: payload.key,
+                    repeat: false,
+                    ctrlKey: false,
+                    shiftKey: false,
+                    altKey: false,
+                    metaKey: false
+                });
+            }
+            pressedKeys.clear();
+        }
+
+        async function enterCapture(event) {
+            const point = event ? eventToRemotePoint(event) : null;
+            if (event && videoMetrics() && !point) return;
+            if (point) remoteCursor = point;
+            inputCaptured = true;
+            document.body.classList.add('captured');
+            updateCursor(remoteCursor);
+            renderStatus();
+            if (video.requestPointerLock && document.pointerLockElement !== video) {
+                try {
+                    await video.requestPointerLock();
+                } catch (e) {
+                    console.warn('Pointer lock failed:', e);
+                }
+            }
+        }
+
+        function exitCapture() {
+            releasePressedKeys();
+            inputCaptured = false;
+            document.body.classList.remove('captured');
+            updateCursor(null);
+            if (document.pointerLockElement === video) {
+                document.exitPointerLock();
+            }
+            renderStatus();
+        }
+
+        function toggleCapture(event) {
+            if (inputCaptured) {
+                exitCapture();
+            } else {
+                enterCapture(event);
+            }
+        }
+
+        window.onerror = (message) => {
+            showError(String(message));
+        };
+
+        window.onunhandledrejection = (event) => {
+            showError(event.reason ? String(event.reason) : '未处理异常');
+        };
+
+        async function connect() {
+            try {
+                updateStatus('connecting');
+
+                // Connect WebSocket
+                ws = new WebSocket('ws://' + window.location.host + '/signal?session=' + sessionId);
+
+                ws.onopen = async () => {
+                    console.log('WebSocket connected');
+                    // Request offer from server
+                    ws.send(JSON.stringify({ type: 'request-offer', sessionId: sessionId }));
+                };
+
+                ws.onmessage = async (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        console.log('Received:', msg);
+                        await handleSignaling(msg);
+                    } catch (e) {
+                        console.error('Failed to parse message:', e, event.data);
+                    }
+                };
+
+                ws.onerror = (e) => {
+                    console.error('WebSocket error:', e);
+                    showError('连接错误');
+                };
+
+                ws.onclose = (e) => {
+                    console.log('WebSocket closed:', e);
+                    updateStatus('disconnected');
+                    setTimeout(() => {
+                        if (ws && ws.readyState === WebSocket.CLOSED) {
+                            connect();
+                        }
+                    }, 5000);
+                };
+
+            } catch (e) {
+                console.error('Connection error:', e);
+                showError('连接失败: ' + e.message);
+            }
+        }
+
+        async function handleSignaling(msg) {
+            switch(msg.type) {
+                case 'offer':
+                    if (!pc) {
+                        pc = new RTCPeerConnection({ iceServers: [] });
+
+                        pc.ontrack = (event) => {
+                            console.log('Received track');
+                            const stream = event.streams && event.streams[0]
+                                ? event.streams[0]
+                                : new MediaStream([event.track]);
+                            video.muted = true;
+                            video.srcObject = stream;
+                            video.style.display = 'block';
+                            setDetail('收到视频轨道');
+                            video.onloadedmetadata = async () => {
+                                setDetail('视频 ' + video.videoWidth + 'x' + video.videoHeight);
+                                try {
+                                    await video.play();
+                                    updateStatus('connected');
+                                } catch (e) {
+                                    showError('播放失败: ' + e.message);
+                                }
+                            };
+                            video.onresize = () => {
+                                setDetail('视频 ' + video.videoWidth + 'x' + video.videoHeight);
+                                updateCursor(null);
+                            };
+                        };
+
+                        pc.onicecandidate = (event) => {
+                            // Send ICE candidate in server-expected format
+                            if (event.candidate) {
+                                ws.send(JSON.stringify({
+                                    type: 'ice',
+                                    sessionId: sessionId,
+                                    data: event.candidate.toJSON()
+                                }));
+                            }
+                        };
+
+                        pc.onconnectionstatechange = () => {
+                            console.log('Connection state:', pc.connectionState);
+                            if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+                                updateStatus('disconnected');
+                            }
+                        };
+                    }
+
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+                    const answer = await pc.createAnswer();
+                    await pc.setLocalDescription(answer);
+                    // Send answer in server-expected format
+                    ws.send(JSON.stringify({
+                        type: 'answer',
+                        sessionId: sessionId,
+                        data: answer
+                    }));
+                    break;
+
+                case 'answer':
+                    if (pc) {
+                        await pc.setRemoteDescription(new RTCSessionDescription(msg.data));
+                    }
+                    break;
+
+                case 'ice':
+                    if (pc && msg.data) {
+                        try {
+                            await pc.addIceCandidate(msg.data);
+                        } catch (e) {
+                            console.error('Failed to add ICE candidate:', e, msg.data);
+                        }
+                    }
+                    break;
+            }
+        }
+
+        // Auto connect on page load
+        window.addEventListener('load', () => {
+            console.log('Page loaded, connecting...');
+            renderStatus();
+            connect();
+        });
+
+        video.addEventListener('click', (event) => {
+            if (!inputCaptured) {
+                enterCapture(event);
+            }
+        });
+
+        video.addEventListener('mousemove', (event) => {
+            if (!canSendInput()) return;
+            const point = document.pointerLockElement === video
+                ? updateLockedRemotePoint(event)
+                : eventToRemotePoint(event);
+            if (!point) return;
+            remoteCursor = point;
+            updateCursor(point);
+            sendInput({
+                action: 'mousemove',
+                x: point.x,
+                y: point.y,
+                movementX: event.movementX || 0,
+                movementY: event.movementY || 0
+            });
+        });
+
+        video.addEventListener('mousedown', (event) => {
+            if (!inputCaptured) {
+                enterCapture(event);
+                event.preventDefault();
+                return;
+            }
+            const point = document.pointerLockElement === video
+                ? remoteCursor
+                : eventToRemotePoint(event);
+            const button = xButton(event.button);
+            if (!point || button === 0) return;
+            sendInput({ action: 'mousedown', x: point.x, y: point.y, button: button });
+            event.preventDefault();
+        });
+
+        video.addEventListener('mouseup', (event) => {
+            if (!canSendInput()) return;
+            const point = document.pointerLockElement === video
+                ? remoteCursor
+                : eventToRemotePoint(event);
+            const button = xButton(event.button);
+            if (!point || button === 0) return;
+            sendInput({ action: 'mouseup', x: point.x, y: point.y, button: button });
+            event.preventDefault();
+        });
+
+        video.addEventListener('wheel', (event) => {
+            if (!canSendInput()) return;
+            const point = document.pointerLockElement === video
+                ? remoteCursor
+                : eventToRemotePoint(event);
+            if (!point) return;
+            sendInput({
+                action: 'wheel',
+                x: point.x,
+                y: point.y,
+                button: event.deltaY < 0 ? 4 : 5
+            });
+            event.preventDefault();
+        }, { passive: false });
+
+        window.addEventListener('keydown', (event) => {
+            if (event.code === 'F8') {
+                toggleCapture(event);
+                event.preventDefault();
+                return;
+            }
+            if (!canSendInput()) return;
+            const payload = keyPayload(event, 'keydown');
+            if (!event.repeat) {
+                pressedKeys.set(payload.code || payload.key, payload);
+            }
+            sendInput(payload);
+            event.preventDefault();
+        });
+
+        window.addEventListener('keyup', (event) => {
+            if (event.code === 'F8') {
+                event.preventDefault();
+                return;
+            }
+            if (!canSendInput()) return;
+            const payload = keyPayload(event, 'keyup');
+            pressedKeys.delete(payload.code || payload.key);
+            sendInput(payload);
+            event.preventDefault();
+        });
+
+        window.addEventListener('contextmenu', (event) => {
+            if (inputCaptured) event.preventDefault();
+        });
+
+        document.addEventListener('pointerlockchange', () => {
+            if (document.pointerLockElement !== video && inputCaptured) {
+                releasePressedKeys();
+                inputCaptured = false;
+                document.body.classList.remove('captured');
+                updateCursor(null);
+                renderStatus();
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            updateCursor(null);
+        });
+
+        window.addEventListener('blur', () => {
+            releasePressedKeys();
+        });
+
+        // Cleanup on page unload
+        window.addEventListener('beforeunload', () => {
+            releasePressedKeys();
+            if (ws) ws.close();
+            if (pc) pc.close();
+        });
+    </script>
+</body>
+</html>

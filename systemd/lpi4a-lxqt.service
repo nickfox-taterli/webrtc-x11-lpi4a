@@ -1,0 +1,17 @@
+[Unit]
+Description=LicheePi 4A LXQt desktop on DISPLAY :0
+Requires=lpi4a-xorg-vkms.service
+After=lpi4a-xorg-vkms.service dbus.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=HOME=/root
+Environment=USER=root
+ExecStart=/root/code/webrtc-x11/scripts/start-lxqt-session.sh
+Restart=always
+RestartSec=2
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

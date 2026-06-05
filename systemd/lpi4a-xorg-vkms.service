@@ -1,0 +1,13 @@
+[Unit]
+Description=LicheePi 4A VKMS Xorg display :0
+After=systemd-modules-load.service systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/root/code/webrtc-x11/scripts/start-xorg-vkms.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

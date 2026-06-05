@@ -1,0 +1,21 @@
+[Unit]
+Description=WebRTC X11 desktop share
+Requires=lpi4a-xorg-vkms.service
+After=lpi4a-xorg-vkms.service lpi4a-lxqt.service network.target
+Wants=lpi4a-lxqt.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code
+Environment=DISPLAY=:0
+Environment=HOME=/root
+Environment=USER=root
+ExecStartPre=/usr/local/bin/vpu-setup.sh
+ExecStart=/root/code/webrtc-x11-bin
+Restart=always
+RestartSec=2
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
